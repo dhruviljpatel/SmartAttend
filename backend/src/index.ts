@@ -41,7 +41,7 @@ app.get(['/api/health', '/health'], async (req, res) => {
   try {
     const mlRes = await fetch(`${mlUrl}/health`, {
       method: 'GET',
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(10000),
     });
     mlStatus.statusCode = mlRes.status;
     mlStatus.reachable = mlRes.ok;

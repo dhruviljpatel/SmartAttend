@@ -79,6 +79,8 @@ export const takeAttendance = async (req: Request, res: Response): Promise<void>
     // 2. Process each classroom image via ML microservice
     const detectedStudentIdsSet = new Set<number>();
     let totalFacesDetected = 0;
+    let mlServiceSuccess = false;
+    let lastMlError = '';
     const mlUrl = getMlServiceUrl();
 
     for (const imageBase64 of images) {
@@ -93,6 +95,7 @@ export const takeAttendance = async (req: Request, res: Response): Promise<void>
         });
 
         if (mlResponse.ok) {
+          mlServiceSuccess = true;
           const mlData = (await mlResponse.json()) as {
             faces_detected?: number;
             embeddings?: number[][];
@@ -117,6 +120,8 @@ export const takeAttendance = async (req: Request, res: Response): Promise<void>
               }
             }
           }
+        } else {
+          lastMlError = `HTTP ${mlResponse.status}`;
         }
 
         // Fallback: If /extract-embeddings was not supported, try /predict-attendance/base64
@@ -128,16 +133,31 @@ export const takeAttendance = async (req: Request, res: Response): Promise<void>
           });
 
           if (predictRes.ok) {
+            mlServiceSuccess = true;
             const mlData = (await predictRes.json()) as PredictResponse;
             totalFacesDetected += mlData.total_faces_detected || 0;
             if (Array.isArray(mlData.detected_student_ids)) {
               mlData.detected_student_ids.forEach((id) => detectedStudentIdsSet.add(Number(id)));
             }
+          } else {
+            lastMlError = `HTTP ${predictRes.status}`;
           }
         }
-      } catch (mlErr) {
+      } catch (mlErr: any) {
+        lastMlError = mlErr?.message || 'Connection failed';
         console.error('[ML Service error connecting to Python microservice]:', mlErr);
       }
+    }
+
+    // If ML service was completely unreachable, do NOT record false "absent" logs
+    if (!mlServiceSuccess && images.length > 0) {
+      res.status(502).json({
+        error: `ML facial recognition service is unavailable (${lastMlError || '502 Bad Gateway'}). Attendance was not recorded.`,
+        hint: mlUrl.includes('localhost')
+          ? 'ML_SERVICE_URL is defaulting to localhost. Set ML_SERVICE_URL in your Render Dashboard.'
+          : `Could not reach ML service at ${mlUrl}. The service may be cold-starting on Render. Please wait 30 seconds and try again.`,
+      });
+      return;
     }
 
     const attendanceTimestamp = new Date();

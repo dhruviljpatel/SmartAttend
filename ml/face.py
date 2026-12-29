@@ -2,6 +2,8 @@ import os
 import io
 import json
 import base64
+import threading
+from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 from dotenv import load_dotenv
 from PIL import Image, ImageOps
@@ -28,19 +30,30 @@ RESEMBLANCE_THRESHOLD = float(os.getenv("RESEMBLANCE_THRESHOLD", "0.6"))
 
 # Cache models in memory to avoid reading heavy dlib weights on every request
 _CACHED_MODELS = None
+_MODEL_LOCK = threading.Lock()
 
 def load_dlib_models():
     global _CACHED_MODELS
     if _CACHED_MODELS is None:
-        detector = dlib.get_frontal_face_detector()
-        sp = dlib.shape_predictor(
-            face_recognition_models.pose_predictor_model_location()
-        )
-        facerec = dlib.face_recognition_model_v1(
-            face_recognition_models.face_recognition_model_location()
-        )
-        _CACHED_MODELS = (detector, sp, facerec)
+        with _MODEL_LOCK:
+            if _CACHED_MODELS is None:
+                detector = dlib.get_frontal_face_detector()
+                sp = dlib.shape_predictor(
+                    face_recognition_models.pose_predictor_model_location()
+                )
+                facerec = dlib.face_recognition_model_v1(
+                    face_recognition_models.face_recognition_model_location()
+                )
+                _CACHED_MODELS = (detector, sp, facerec)
     return _CACHED_MODELS
+
+def _preload_models_background():
+    """Preloads dlib models after server boot so the first face request doesn't stall."""
+    try:
+        load_dlib_models()
+        print("[ML Service] dlib models preloaded into memory.")
+    except Exception as e:
+        print(f"[ML Service] Background model preload failed: {e}")
 
 
 def get_face_embeddings(image_np: np.ndarray) -> List[np.ndarray]:
@@ -282,10 +295,17 @@ def base64_to_image_np(base64_str: str) -> np.ndarray:
 # FastAPI Application & Endpoints
 # ==========================================
 
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    threading.Thread(target=_preload_models_background, daemon=True).start()
+    yield
+
+
 app = FastAPI(
     title="SmartAttend Face Recognition API",
     description="FastAPI service for facial embedding extraction and attendance prediction",
     version="1.0.0",
+    lifespan=lifespan,
 )
 
 # CORS Middleware (allows requests from frontend and backend)
@@ -311,6 +331,7 @@ def health_check():
         "service": "SmartAttend ML Pipeline",
         "backend_url": BACKEND_URL,
         "resemblance_threshold": RESEMBLANCE_THRESHOLD,
+        "models_loaded": _CACHED_MODELS is not None,
     }
 
 
