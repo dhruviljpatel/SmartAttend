@@ -1,6 +1,5 @@
 import { type ReactNode, useEffect, useState } from 'react';
-import axios from 'axios';
-import { api } from '@/lib/api';
+import { API_BASE_URL } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import {
     SmartAttendCapLogo,
@@ -37,10 +36,58 @@ interface ServerWakeupGateProps {
     children: ReactNode;
 }
 
-const MAX_BACKEND_ATTEMPTS = 8;
-const MAX_ML_ATTEMPTS = 10;
-const RETRY_DELAY_MS = 8000;
+const BACKEND_RETRY_DELAYS = [15000, 20000, 25000];
+const MAX_BACKEND_ATTEMPTS = BACKEND_RETRY_DELAYS.length + 1;
+const MAX_ML_ATTEMPTS = 8;
+const ML_RETRY_DELAY_MS = 12000;
 const MODEL_PRELOAD_POLL_MS = 2500;
+
+class WakeupHttpError extends Error {
+    status: number;
+    constructor(status: number) {
+        super(`HTTP ${status}`);
+        this.status = status;
+    }
+}
+
+/**
+ * Sends a CORS "simple" GET request (no Content-Type or Authorization headers)
+ * so the browser skips the OPTIONS preflight that Render/Cloudflare often blocks
+ * while a free-tier container is sleeping.
+ */
+async function fetchHealthSimple(
+    url: string,
+    parentSignal: AbortSignal,
+    timeoutMs: number
+): Promise<HealthPayload> {
+    const controller = new AbortController();
+    let timedOut = false;
+    const onParentAbort = () => controller.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+    const timeoutId = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+    }, timeoutMs);
+    try {
+        const res = await fetch(url, {
+            method: 'GET',
+            signal: controller.signal,
+        });
+        if (!res.ok) {
+            throw new WakeupHttpError(res.status);
+        }
+        return (await res.json()) as HealthPayload;
+    } catch (err: any) {
+        if (timedOut && err?.name === 'AbortError') {
+            throw new Error('Request timed out');
+        }
+        throw err;
+    } finally {
+        window.clearTimeout(timeoutId);
+        parentSignal.removeEventListener('abort', onParentAbort);
+    }
+}
 
 export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
     const [isReady, setIsReady] = useState(false);
@@ -88,16 +135,17 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
             activeController = new AbortController();
 
             try {
-                // Stage 1: Wake Backend API first with a single long-held request
+                // Stage 1: Wake Backend API first with a single preflight-free GET
                 if (!backendReady) {
-                    const backendRes = await api.get<HealthPayload>('/health?skipMl=1', {
-                        timeout: 65000,
-                        signal: activeController.signal,
-                    });
+                    const backendData = await fetchHealthSimple(
+                        `${API_BASE_URL}/health?skipMl=1`,
+                        activeController.signal,
+                        65000
+                    );
 
                     if (cancelled) return;
 
-                    if (backendRes.data?.status === 'ok') {
+                    if (backendData?.status === 'ok') {
                         backendReady = true;
                         setBackendStatus('done');
                         setMlStatus('active');
@@ -110,14 +158,14 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                 }
 
                 // Stage 2: Wake ML service with a single long-held health check
-                const res = await api.get<HealthPayload>('/health', {
-                    timeout: 65000,
-                    signal: activeController.signal,
-                });
+                const data = await fetchHealthSimple(
+                    `${API_BASE_URL}/health`,
+                    activeController.signal,
+                    65000
+                );
 
                 if (cancelled) return;
 
-                const data = res.data;
                 if (data?.status === 'ok') {
                     setBackendStatus('done');
 
@@ -175,15 +223,15 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    scheduleNext(RETRY_DELAY_MS);
+                    scheduleNext(ML_RETRY_DELAY_MS);
                     return;
                 }
             } catch (err: any) {
-                if (cancelled || axios.isCancel(err) || err?.name === 'CanceledError') {
+                if (cancelled || err?.name === 'AbortError') {
                     return;
                 }
 
-                const httpStatus = err?.response?.status;
+                const httpStatus = err instanceof WakeupHttpError ? err.status : undefined;
                 if (httpStatus === 429) {
                     if (!backendReady) {
                         setBackendStatus('error');
@@ -206,24 +254,29 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     setModelsStatus('pending');
                     setStatusHeadline('Waking up cloud services...');
                     setStatusDetail(
-                        `Waiting for Render backend container to respond (attempt ${backendAttempts}/${MAX_BACKEND_ATTEMPTS})...`
+                        `First wake-up signal sent. Waiting for Render container to boot (check ${backendAttempts}/${MAX_BACKEND_ATTEMPTS})...`
                     );
 
                     if (backendAttempts >= MAX_BACKEND_ATTEMPTS) {
                         setBackendStatus('error');
                         setErrorInfo({
-                            title: 'Servers Still Starting or Unreachable',
+                            title: 'Could Not Auto-Wake Backend',
                             message:
-                                'The backend did not finish booting in time. If your Render service was sleeping or redeploying, give it a moment and retry.',
+                                'Render/Cloudflare blocked background wake-up checks while the server was asleep. Open the backend wake page in a new tab, then click Retry.',
                         });
                         return;
                     }
+
+                    const delay =
+                        BACKEND_RETRY_DELAYS[Math.min(backendAttempts - 1, BACKEND_RETRY_DELAYS.length - 1)];
+                    scheduleNext(delay);
+                    return;
                 } else {
                     mlAttempts += 1;
                     setMlStatus('active');
                     setStatusHeadline('Waking AI face engine...');
                     setStatusDetail(
-                        `Waiting for ML service to finish starting (attempt ${mlAttempts}/${MAX_ML_ATTEMPTS})...`
+                        `Waiting for ML service to finish starting (check ${mlAttempts}/${MAX_ML_ATTEMPTS})...`
                     );
 
                     if (mlAttempts >= MAX_ML_ATTEMPTS) {
@@ -235,9 +288,9 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         });
                         return;
                     }
-                }
 
-                scheduleNext(RETRY_DELAY_MS);
+                    scheduleNext(ML_RETRY_DELAY_MS);
+                }
             }
         };
 
@@ -376,17 +429,39 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                     {/* Footer Hint or Retry Action */}
                     {errorInfo ? (
-                        <Button
-                            onClick={handleRetry}
-                            className="w-full h-11 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-md transition-all flex items-center justify-center gap-2"
-                        >
-                            <Icons8Refresh className="w-4 h-4" />
-                            <span>Retry Connection</span>
-                        </Button>
+                        <div className="space-y-2.5">
+                            <Button
+                                onClick={handleRetry}
+                                className="w-full h-11 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-md transition-all flex items-center justify-center gap-2"
+                            >
+                                <Icons8Refresh className="w-4 h-4" />
+                                <span>Retry Connection</span>
+                            </Button>
+                            <a
+                                href={`${API_BASE_URL}/health`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
+                            >
+                                <span>Open Backend Wake Page ↗</span>
+                            </a>
+                        </div>
                     ) : (
-                        <p className="text-[11px] text-center text-gray-400 pt-1">
-                            Free-tier cloud instances sleep after inactivity. First wake-up usually takes 20–50 seconds.
-                        </p>
+                        <div className="space-y-1.5 pt-1 text-center">
+                            <p className="text-[11px] text-gray-400">
+                                Free-tier cloud instances sleep after inactivity. First wake-up usually takes 20–50 seconds.
+                            </p>
+                            {elapsedSeconds >= 18 && backendStatus !== 'done' && (
+                                <a
+                                    href={`${API_BASE_URL}/health`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="inline-block text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
+                                >
+                                    Taking too long? Open backend wake page ↗
+                                </a>
+                            )}
+                        </div>
                     )}
                 </div>
             </div>
