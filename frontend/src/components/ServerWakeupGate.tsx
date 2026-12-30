@@ -140,6 +140,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
             setRetryCountdown(null);
             activeController = new AbortController();
+            const startedAt = Date.now();
 
             try {
                 // Stage 1: Wake Backend API first with a single preflight-free GET
@@ -255,6 +256,18 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                 }
 
                 if (!backendReady) {
+                    const failedFastMs = Date.now() - startedAt;
+                    if (failedFastMs < 4000) {
+                        setBackendStatus('error');
+                        setErrorInfo({
+                            isRateLimited: true,
+                            title: 'Cloudflare / Render Blocked Auto-Wake',
+                            message:
+                                'Render returned an immediate 429 / proxy block to browser fetch. Open the backend wake page in a new tab to wake it up, then come back and click Retry Connection.',
+                        });
+                        return;
+                    }
+
                     backendAttempts += 1;
                     setBackendStatus('active');
                     setMlStatus('pending');
@@ -449,7 +462,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                                 <span>Retry Connection</span>
                             </Button>
                             <a
-                                href={`${API_BASE_URL}/health`}
+                                href={`${API_BASE_URL}/health?skipMl=1`}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
@@ -464,7 +477,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                             </p>
                             {elapsedSeconds >= 18 && backendStatus !== 'done' && (
                                 <a
-                                    href={`${API_BASE_URL}/health`}
+                                    href={`${API_BASE_URL}/health?skipMl=1`}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="inline-block text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
