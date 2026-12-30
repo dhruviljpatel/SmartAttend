@@ -30,19 +30,9 @@ app.use('/students', studentRoutes);
 app.use('/subjects', subjectRoutes);
 app.use('/attendance', attendanceRoutes);
 
-// Health check routes with live ML service connectivity diagnostics
-app.get(['/api/health', '/health'], async (req, res) => {
-  const skipMl = req.query.skipMl === '1' || req.query.skipMl === 'true';
-  if (skipMl) {
-    res.json({
-      status: 'ok',
-      message: 'SmartAttend API is running',
-      timestamp: new Date().toISOString(),
-    });
-    return;
-  }
-
+async function probeMlHealth(): Promise<Record<string, any>> {
   const mlUrl = getMlServiceUrl();
+  const startedAt = Date.now();
   const mlStatus: Record<string, any> = {
     url: mlUrl,
     reachable: false,
@@ -57,8 +47,14 @@ app.get(['/api/health', '/health'], async (req, res) => {
     });
     mlStatus.statusCode = mlRes.status;
     mlStatus.reachable = mlRes.ok;
+    mlStatus.latencyMs = Date.now() - startedAt;
+
     if (mlRes.ok) {
-      mlStatus.data = await mlRes.json().catch(() => null);
+      const data = await mlRes.json().catch(() => null);
+      mlStatus.data = data;
+      if (data && typeof data === 'object' && 'models_loaded' in data) {
+        mlStatus.modelsLoaded = Boolean(data.models_loaded);
+      }
     } else {
       mlStatus.error = `ML service responded with HTTP ${mlRes.status}`;
       const rawText = await mlRes.text().catch(() => '');
@@ -68,12 +64,45 @@ app.get(['/api/health', '/health'], async (req, res) => {
     }
   } catch (err: any) {
     mlStatus.reachable = false;
+    mlStatus.latencyMs = Date.now() - startedAt;
     mlStatus.error = err.message || 'Connection failed';
   }
+
+  return mlStatus;
+}
+
+// Health check routes with live ML service connectivity diagnostics
+app.get(['/api/health', '/health'], async (req, res) => {
+  const skipMl = req.query.skipMl === '1' || req.query.skipMl === 'true';
+  if (skipMl) {
+    res.json({
+      status: 'ok',
+      message: 'SmartAttend API is running',
+      timestamp: new Date().toISOString(),
+      mlUrl: getMlServiceUrl(),
+    });
+    return;
+  }
+
+  const mlStatus = await probeMlHealth();
 
   res.json({
     status: 'ok',
     message: 'SmartAttend API is running',
+    timestamp: new Date().toISOString(),
+    mlService: mlStatus,
+  });
+});
+
+// Dedicated endpoint for waking and inspecting the Python ML service
+app.get(['/api/health/ml', '/health/ml'], async (_req, res) => {
+  const mlStatus = await probeMlHealth();
+
+  res.json({
+    status: mlStatus.reachable ? 'ok' : 'unavailable',
+    message: mlStatus.reachable
+      ? 'SmartAttend ML service is awake'
+      : mlStatus.error || 'ML service is waking up or unreachable',
     timestamp: new Date().toISOString(),
     mlService: mlStatus,
   });

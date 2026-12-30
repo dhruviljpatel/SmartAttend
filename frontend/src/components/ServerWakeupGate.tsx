@@ -15,10 +15,16 @@ type StepStatus = 'pending' | 'active' | 'done' | 'error';
 
 interface HealthPayload {
     status?: string;
+    message?: string;
+    mlUrl?: string;
     mlService?: {
+        url?: string;
         reachable?: boolean;
         statusCode?: number;
+        latencyMs?: number;
+        modelsLoaded?: boolean;
         error?: string;
+        details?: string;
         data?: {
             status?: string;
             models_loaded?: boolean;
@@ -103,6 +109,8 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
     );
     const [elapsedSeconds, setElapsedSeconds] = useState(0);
     const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
+    const [mlWakeUrl, setMlWakeUrl] = useState<string | null>(null);
+    const [mlStepDetail, setMlStepDetail] = useState('FastAPI Recognition Service');
     const [errorInfo, setErrorInfo] = useState<WakeupError | null>(null);
 
     // Live elapsed clock + retry cooldown countdown while services are booting
@@ -155,32 +163,61 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                     if (backendData?.status === 'ok') {
                         backendReady = true;
+                        if (backendData.mlUrl) {
+                            setMlWakeUrl(backendData.mlUrl);
+                        }
                         setBackendStatus('done');
                         setMlStatus('active');
                         setModelsStatus('pending');
+                        setMlStepDetail('Calling /api/health/ml to wake container...');
                         setStatusHeadline('Waking AI face engine...');
                         setStatusDetail(
-                            'Backend API is ready. Starting ML service container (may take up to 60s on cold start).'
+                            'Backend API is ready. Pinging /api/health/ml to wake ML service container (may take up to 60s on cold start).'
                         );
                     }
                 }
 
-                // Stage 2: Wake ML service with a single long-held health check
-                const data = await fetchHealthSimple(
-                    `${API_BASE_URL}/health`,
-                    activeController.signal,
-                    FETCH_TIMEOUT_MS
-                );
+                // Stage 2: Wake ML service via dedicated /api/health/ml (falls back to /api/health if older backend)
+                let data: HealthPayload;
+                try {
+                    data = await fetchHealthSimple(
+                        `${API_BASE_URL}/health/ml`,
+                        activeController.signal,
+                        FETCH_TIMEOUT_MS
+                    );
+                } catch (mlRouteErr: any) {
+                    if (mlRouteErr instanceof WakeupHttpError && mlRouteErr.status === 404) {
+                        data = await fetchHealthSimple(
+                            `${API_BASE_URL}/health`,
+                            activeController.signal,
+                            FETCH_TIMEOUT_MS
+                        );
+                    } else {
+                        throw mlRouteErr;
+                    }
+                }
 
                 if (cancelled) return;
 
-                if (data?.status === 'ok') {
+                if (data?.mlService?.url) {
+                    setMlWakeUrl(data.mlService.url);
+                }
+
+                if (data?.mlService || data?.status === 'ok') {
                     setBackendStatus('done');
 
                     if (data.mlService?.reachable) {
+                        const latencyLabel =
+                            typeof data.mlService.latencyMs === 'number'
+                                ? ` • ${(data.mlService.latencyMs / 1000).toFixed(1)}s`
+                                : '';
                         setMlStatus('done');
+                        setMlStepDetail(
+                            `Online (HTTP ${data.mlService.statusCode ?? 200}${latencyLabel})`
+                        );
 
-                        const modelsLoaded = data.mlService.data?.models_loaded;
+                        const modelsLoaded =
+                            data.mlService.modelsLoaded ?? data.mlService.data?.models_loaded;
                         if (modelsLoaded === false && mlAttempts < MAX_ML_ATTEMPTS) {
                             mlAttempts += 1;
                             setModelsStatus('active');
@@ -201,13 +238,17 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    if (data.mlService?.statusCode === 429) {
+                    const mlHttp = data.mlService?.statusCode;
+                    const mlErr = data.mlService?.error || (mlHttp ? `HTTP ${mlHttp}` : 'Unavailable');
+                    setMlStepDetail(mlErr);
+
+                    if (mlHttp === 429) {
                         setMlStatus('error');
                         setErrorInfo({
                             isRateLimited: true,
                             title: 'AI Engine Temporarily Rate Limited',
                             message:
-                                'Render paused wake-up calls to the ML service (HTTP 429). Wait 60 seconds without refreshing, then click Retry.',
+                                'Render paused wake-up calls to the ML service (HTTP 429). Open the ML wake page or wait 60 seconds, then click Retry.',
                         });
                         return;
                     }
@@ -218,7 +259,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     setModelsStatus('pending');
                     setStatusHeadline('Waking AI face engine...');
                     setStatusDetail(
-                        'Backend API is ready. Waiting 60s before re-checking ML service so Render is not rate-limited.'
+                        `Backend is ready (${mlErr}). Waiting 60s before re-checking /api/health/ml.`
                     );
 
                     if (mlAttempts >= MAX_ML_ATTEMPTS) {
@@ -226,7 +267,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         setErrorInfo({
                             title: 'AI Face Engine Timed Out',
                             message:
-                                'The backend is awake, but the ML face recognition service took too long to respond. Click Retry to check again.',
+                                'The backend is awake, but the ML face recognition service took too long to respond. Click Retry or open the ML wake page.',
                         });
                         return;
                     }
@@ -330,6 +371,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         setStatusDetail('Pinging backend & ML health endpoints');
         setElapsedSeconds(0);
         setRetryCountdown(null);
+        setMlStepDetail('FastAPI Recognition Service');
         setRetryCycle((c) => c + 1);
     };
 
@@ -440,7 +482,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         <ServiceStepRow
                             icon={<Icons8FaceScan className="w-4 h-4" />}
                             title="AI Face Engine"
-                            subtitle="FastAPI Recognition Service"
+                            subtitle={mlStepDetail}
                             status={mlStatus}
                         />
                         <ServiceStepRow
@@ -462,13 +504,23 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                                 <span>Retry Connection</span>
                             </Button>
                             <a
-                                href={`${API_BASE_URL}/health?skipMl=1`}
+                                href={`${API_BASE_URL}/health`}
                                 target="_blank"
                                 rel="noopener noreferrer"
                                 className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
                             >
                                 <span>Open Backend Wake Page ↗</span>
                             </a>
+                            {mlWakeUrl && !mlWakeUrl.includes('localhost') && (
+                                <a
+                                    href={`${mlWakeUrl.replace(/\/+$/, '')}/health`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
+                                >
+                                    <span>Open ML Wake Page ↗</span>
+                                </a>
+                            )}
                         </div>
                     ) : (
                         <div className="space-y-1.5 pt-1 text-center">
@@ -477,7 +529,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                             </p>
                             {elapsedSeconds >= 18 && backendStatus !== 'done' && (
                                 <a
-                                    href={`${API_BASE_URL}/health?skipMl=1`}
+                                    href={`${API_BASE_URL}/health`}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="inline-block text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
@@ -485,6 +537,20 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                                     Taking too long? Open backend wake page ↗
                                 </a>
                             )}
+                            {elapsedSeconds >= 25 &&
+                                backendStatus === 'done' &&
+                                mlStatus !== 'done' &&
+                                mlWakeUrl &&
+                                !mlWakeUrl.includes('localhost') && (
+                                    <a
+                                        href={`${mlWakeUrl.replace(/\/+$/, '')}/health`}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="inline-block text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
+                                    >
+                                        ML taking too long? Open ML wake page ↗
+                                    </a>
+                                )}
                         </div>
                     )}
                 </div>
