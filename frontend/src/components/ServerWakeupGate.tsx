@@ -36,11 +36,11 @@ interface ServerWakeupGateProps {
     children: ReactNode;
 }
 
-const BACKEND_RETRY_DELAYS = [15000, 20000, 25000];
-const MAX_BACKEND_ATTEMPTS = BACKEND_RETRY_DELAYS.length + 1;
-const MAX_ML_ATTEMPTS = 8;
-const ML_RETRY_DELAY_MS = 12000;
-const MODEL_PRELOAD_POLL_MS = 2500;
+const RETRY_WAIT_MS = 60000;
+const FETCH_TIMEOUT_MS = 75000;
+const MAX_BACKEND_ATTEMPTS = 3;
+const MAX_ML_ATTEMPTS = 4;
+const MODEL_PRELOAD_POLL_MS = 5000;
 
 class WakeupHttpError extends Error {
     status: number;
@@ -102,13 +102,15 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         'Starting backend API & database connection on Render'
     );
     const [elapsedSeconds, setElapsedSeconds] = useState(0);
+    const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
     const [errorInfo, setErrorInfo] = useState<WakeupError | null>(null);
 
-    // Live elapsed clock while services are booting
+    // Live elapsed clock + retry cooldown countdown while services are booting
     useEffect(() => {
         if (isReady || errorInfo) return;
         const interval = window.setInterval(() => {
             setElapsedSeconds((prev) => prev + 1);
+            setRetryCountdown((prev) => (prev !== null && prev > 1 ? prev - 1 : null));
         }, 1000);
         return () => window.clearInterval(interval);
     }, [isReady, errorInfo, retryCycle]);
@@ -126,12 +128,17 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
         const scheduleNext = (delayMs: number) => {
             if (cancelled) return;
-            timerId = window.setTimeout(checkHealth, delayMs);
+            setRetryCountdown(delayMs >= 10000 ? Math.ceil(delayMs / 1000) : null);
+            timerId = window.setTimeout(() => {
+                setRetryCountdown(null);
+                checkHealth();
+            }, delayMs);
         };
 
         const checkHealth = async () => {
             if (cancelled) return;
 
+            setRetryCountdown(null);
             activeController = new AbortController();
 
             try {
@@ -140,7 +147,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     const backendData = await fetchHealthSimple(
                         `${API_BASE_URL}/health?skipMl=1`,
                         activeController.signal,
-                        65000
+                        FETCH_TIMEOUT_MS
                     );
 
                     if (cancelled) return;
@@ -152,7 +159,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         setModelsStatus('pending');
                         setStatusHeadline('Waking AI face engine...');
                         setStatusDetail(
-                            'Backend API is ready. Starting ML service container (~25–45s on cold start).'
+                            'Backend API is ready. Starting ML service container (may take up to 60s on cold start).'
                         );
                     }
                 }
@@ -161,7 +168,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                 const data = await fetchHealthSimple(
                     `${API_BASE_URL}/health`,
                     activeController.signal,
-                    65000
+                    FETCH_TIMEOUT_MS
                 );
 
                 if (cancelled) return;
@@ -199,7 +206,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                             isRateLimited: true,
                             title: 'AI Engine Temporarily Rate Limited',
                             message:
-                                'Render paused wake-up calls to the ML service (HTTP 429). Wait ~30 seconds without refreshing, then click Retry.',
+                                'Render paused wake-up calls to the ML service (HTTP 429). Wait 60 seconds without refreshing, then click Retry.',
                         });
                         return;
                     }
@@ -210,7 +217,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     setModelsStatus('pending');
                     setStatusHeadline('Waking AI face engine...');
                     setStatusDetail(
-                        'Backend API is ready. Waiting for the ML service container to boot (~25–45s).'
+                        'Backend API is ready. Waiting 60s before re-checking ML service so Render is not rate-limited.'
                     );
 
                     if (mlAttempts >= MAX_ML_ATTEMPTS) {
@@ -223,7 +230,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    scheduleNext(ML_RETRY_DELAY_MS);
+                    scheduleNext(RETRY_WAIT_MS);
                     return;
                 }
             } catch (err: any) {
@@ -242,7 +249,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         isRateLimited: true,
                         title: 'Wake-up Temporarily Rate Limited',
                         message:
-                            'Render paused rapid wake-up requests (HTTP 429). Please wait ~30 seconds, then click Retry.',
+                            'Render paused rapid wake-up requests (HTTP 429). Please wait 60 seconds, then click Retry.',
                     });
                     return;
                 }
@@ -254,7 +261,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     setModelsStatus('pending');
                     setStatusHeadline('Waking up cloud services...');
                     setStatusDetail(
-                        `First wake-up signal sent. Waiting for Render container to boot (check ${backendAttempts}/${MAX_BACKEND_ATTEMPTS})...`
+                        `Wake-up signal sent (${backendAttempts}/${MAX_BACKEND_ATTEMPTS}). Waiting 60s for Render container to boot cleanly.`
                     );
 
                     if (backendAttempts >= MAX_BACKEND_ATTEMPTS) {
@@ -267,16 +274,14 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    const delay =
-                        BACKEND_RETRY_DELAYS[Math.min(backendAttempts - 1, BACKEND_RETRY_DELAYS.length - 1)];
-                    scheduleNext(delay);
+                    scheduleNext(RETRY_WAIT_MS);
                     return;
                 } else {
                     mlAttempts += 1;
                     setMlStatus('active');
                     setStatusHeadline('Waking AI face engine...');
                     setStatusDetail(
-                        `Waiting for ML service to finish starting (check ${mlAttempts}/${MAX_ML_ATTEMPTS})...`
+                        `Waiting 60s for ML service to finish starting (${mlAttempts}/${MAX_ML_ATTEMPTS})...`
                     );
 
                     if (mlAttempts >= MAX_ML_ATTEMPTS) {
@@ -289,7 +294,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    scheduleNext(ML_RETRY_DELAY_MS);
+                    scheduleNext(RETRY_WAIT_MS);
                 }
             }
         };
@@ -311,6 +316,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         setStatusHeadline('Reconnecting to cloud services...');
         setStatusDetail('Pinging backend & ML health endpoints');
         setElapsedSeconds(0);
+        setRetryCountdown(null);
         setRetryCycle((c) => c + 1);
     };
 
@@ -389,6 +395,11 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         </h2>
                         <p className="text-xs sm:text-sm text-gray-500 mt-1 leading-relaxed">
                             {errorInfo ? errorInfo.message : statusDetail}
+                            {!errorInfo && retryCountdown !== null && (
+                                <span className="block mt-1 font-semibold text-indigo-600 tabular-nums">
+                                    Next check in {retryCountdown}s...
+                                </span>
+                            )}
                         </p>
 
                         {!errorInfo && (

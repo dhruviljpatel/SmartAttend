@@ -49,11 +49,11 @@ app.get(['/api/health', '/health'], async (req, res) => {
   };
 
   try {
-    // Allow up to 50s so a single request can hold open through a Render ML cold-start (~35-40s)
+    // Allow up to 65s so a single request can hold open through a Render ML cold-start
     // without timing out early and triggering Render's 429 hibernate-rate-limit on retries.
     const mlRes = await fetch(`${mlUrl}/health`, {
       method: 'GET',
-      signal: AbortSignal.timeout(50000),
+      signal: AbortSignal.timeout(65000),
     });
     mlStatus.statusCode = mlRes.status;
     mlStatus.reachable = mlRes.ok;
