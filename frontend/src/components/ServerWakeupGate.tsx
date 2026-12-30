@@ -73,6 +73,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         let cancelled = false;
         let timerId: number | undefined;
         let activeController: AbortController | null = null;
+        let backendReady = false;
         let backendAttempts = 0;
         let mlAttempts = 0;
 
@@ -87,8 +88,30 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
             activeController = new AbortController();
 
             try {
+                // Stage 1: Wake Backend API first with a single long-held request
+                if (!backendReady) {
+                    const backendRes = await api.get<HealthPayload>('/health?skipMl=1', {
+                        timeout: 65000,
+                        signal: activeController.signal,
+                    });
+
+                    if (cancelled) return;
+
+                    if (backendRes.data?.status === 'ok') {
+                        backendReady = true;
+                        setBackendStatus('done');
+                        setMlStatus('active');
+                        setModelsStatus('pending');
+                        setStatusHeadline('Waking AI face engine...');
+                        setStatusDetail(
+                            'Backend API is ready. Starting ML service container (~25–45s on cold start).'
+                        );
+                    }
+                }
+
+                // Stage 2: Wake ML service with a single long-held health check
                 const res = await api.get<HealthPayload>('/health', {
-                    timeout: 60000,
+                    timeout: 65000,
                     signal: activeController.signal,
                 });
 
@@ -122,13 +145,24 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         return;
                     }
 
-                    // Backend is awake, ML container is still cold-starting
+                    if (data.mlService?.statusCode === 429) {
+                        setMlStatus('error');
+                        setErrorInfo({
+                            isRateLimited: true,
+                            title: 'AI Engine Temporarily Rate Limited',
+                            message:
+                                'Render paused wake-up calls to the ML service (HTTP 429). Wait ~30 seconds without refreshing, then click Retry.',
+                        });
+                        return;
+                    }
+
+                    // ML container is still cold-starting
                     mlAttempts += 1;
                     setMlStatus('active');
                     setModelsStatus('pending');
                     setStatusHeadline('Waking AI face engine...');
                     setStatusDetail(
-                        'Backend API is ready. Waiting for the ML service container to boot (~20–40s).'
+                        'Backend API is ready. Waiting for the ML service container to boot (~25–45s).'
                     );
 
                     if (mlAttempts >= MAX_ML_ATTEMPTS) {
@@ -151,7 +185,11 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                 const httpStatus = err?.response?.status;
                 if (httpStatus === 429) {
-                    setBackendStatus('error');
+                    if (!backendReady) {
+                        setBackendStatus('error');
+                    } else {
+                        setMlStatus('error');
+                    }
                     setErrorInfo({
                         isRateLimited: true,
                         title: 'Wake-up Temporarily Rate Limited',
@@ -161,23 +199,42 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     return;
                 }
 
-                backendAttempts += 1;
-                setBackendStatus('active');
-                setMlStatus('pending');
-                setModelsStatus('pending');
-                setStatusHeadline('Waking up cloud services...');
-                setStatusDetail(
-                    `Waiting for Render backend container to respond (attempt ${backendAttempts}/${MAX_BACKEND_ATTEMPTS})...`
-                );
+                if (!backendReady) {
+                    backendAttempts += 1;
+                    setBackendStatus('active');
+                    setMlStatus('pending');
+                    setModelsStatus('pending');
+                    setStatusHeadline('Waking up cloud services...');
+                    setStatusDetail(
+                        `Waiting for Render backend container to respond (attempt ${backendAttempts}/${MAX_BACKEND_ATTEMPTS})...`
+                    );
 
-                if (backendAttempts >= MAX_BACKEND_ATTEMPTS) {
-                    setBackendStatus('error');
-                    setErrorInfo({
-                        title: 'Servers Still Starting or Unreachable',
-                        message:
-                            'The backend did not finish booting in time. If your Render service was sleeping or redeploying, give it a moment and retry.',
-                    });
-                    return;
+                    if (backendAttempts >= MAX_BACKEND_ATTEMPTS) {
+                        setBackendStatus('error');
+                        setErrorInfo({
+                            title: 'Servers Still Starting or Unreachable',
+                            message:
+                                'The backend did not finish booting in time. If your Render service was sleeping or redeploying, give it a moment and retry.',
+                        });
+                        return;
+                    }
+                } else {
+                    mlAttempts += 1;
+                    setMlStatus('active');
+                    setStatusHeadline('Waking AI face engine...');
+                    setStatusDetail(
+                        `Waiting for ML service to finish starting (attempt ${mlAttempts}/${MAX_ML_ATTEMPTS})...`
+                    );
+
+                    if (mlAttempts >= MAX_ML_ATTEMPTS) {
+                        setMlStatus('error');
+                        setErrorInfo({
+                            title: 'AI Face Engine Timed Out',
+                            message:
+                                'The ML service took too long to respond. Wait a moment and click Retry.',
+                        });
+                        return;
+                    }
                 }
 
                 scheduleNext(RETRY_DELAY_MS);

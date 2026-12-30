@@ -32,6 +32,16 @@ app.use('/attendance', attendanceRoutes);
 
 // Health check routes with live ML service connectivity diagnostics
 app.get(['/api/health', '/health'], async (req, res) => {
+  const skipMl = req.query.skipMl === '1' || req.query.skipMl === 'true';
+  if (skipMl) {
+    res.json({
+      status: 'ok',
+      message: 'SmartAttend API is running',
+      timestamp: new Date().toISOString(),
+    });
+    return;
+  }
+
   const mlUrl = getMlServiceUrl();
   const mlStatus: Record<string, any> = {
     url: mlUrl,
@@ -39,9 +49,11 @@ app.get(['/api/health', '/health'], async (req, res) => {
   };
 
   try {
+    // Allow up to 50s so a single request can hold open through a Render ML cold-start (~35-40s)
+    // without timing out early and triggering Render's 429 hibernate-rate-limit on retries.
     const mlRes = await fetch(`${mlUrl}/health`, {
       method: 'GET',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(50000),
     });
     mlStatus.statusCode = mlRes.status;
     mlStatus.reachable = mlRes.ok;
