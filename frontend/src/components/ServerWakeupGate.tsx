@@ -45,7 +45,6 @@ interface ServerWakeupGateProps {
 const RETRY_WAIT_MS = 60000;
 const FETCH_TIMEOUT_MS = 75000;
 const MAX_BACKEND_ATTEMPTS = 3;
-const MAX_ML_ATTEMPTS = 4;
 const MAX_MODEL_POLL_ATTEMPTS = 12;
 const MODEL_PRELOAD_POLL_MS = 5000;
 
@@ -99,6 +98,8 @@ async function fetchHealthSimple(
 export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
     const [isReady, setIsReady] = useState(false);
     const [retryCycle, setRetryCycle] = useState(0);
+    const [mlWakeTrigger, setMlWakeTrigger] = useState(0);
+    const [awaitingMlClick, setAwaitingMlClick] = useState(false);
 
     const [backendStatus, setBackendStatus] = useState<StepStatus>('active');
     const [mlStatus, setMlStatus] = useState<StepStatus>('pending');
@@ -115,39 +116,35 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
     const [mlStepDetail, setMlStepDetail] = useState('FastAPI Recognition Service');
     const [errorInfo, setErrorInfo] = useState<WakeupError | null>(null);
 
-    // Live elapsed clock + retry cooldown countdown while services are booting
+    // Live elapsed clock + retry cooldown countdown while actively waking
     useEffect(() => {
-        if (isReady || errorInfo) return;
+        if (isReady || errorInfo || awaitingMlClick) return;
         const interval = window.setInterval(() => {
             setElapsedSeconds((prev) => prev + 1);
             setRetryCountdown((prev) => (prev !== null && prev > 1 ? prev - 1 : null));
         }, 1000);
         return () => window.clearInterval(interval);
-    }, [isReady, errorInfo, retryCycle]);
+    }, [isReady, errorInfo, awaitingMlClick, retryCycle, mlWakeTrigger]);
 
-    // Health check & wake orchestration
+    // Stage 1: Wake backend only on initial mount (never auto-calls ML)
     useEffect(() => {
         if (isReady) return;
 
         let cancelled = false;
         let timerId: number | undefined;
         let activeController: AbortController | null = null;
-        let backendReady = false;
         let backendAttempts = 0;
-        let mlAttempts = 0;
-        let modelPollAttempts = 0;
 
-        const scheduleNext = (delayMs: number) => {
+        const scheduleBackendRetry = (delayMs: number) => {
             if (cancelled) return;
             setRetryCountdown(delayMs >= 10000 ? Math.ceil(delayMs / 1000) : null);
             timerId = window.setTimeout(() => {
                 setRetryCountdown(null);
-                // Short 50ms debounce prevents React StrictMode dev double-mount from firing two wakeups
-        timerId = window.setTimeout(checkHealth, 50);
+                wakeBackend();
             }, delayMs);
         };
 
-        const checkHealth = async () => {
+        const wakeBackend = async () => {
             if (cancelled) return;
 
             setRetryCountdown(null);
@@ -155,138 +152,27 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
             const startedAt = Date.now();
 
             try {
-                // Stage 1: Wake Backend API first with a single preflight-free GET
-                if (!backendReady) {
-                    const backendData = await fetchHealthSimple(
-                        `${API_BASE_URL}/health?skipMl=1`,
-                        activeController.signal,
-                        FETCH_TIMEOUT_MS
-                    );
-
-                    if (cancelled) return;
-
-                    if (backendData?.status === 'ok') {
-                        backendReady = true;
-                        if (backendData.mlUrl) {
-                            setMlWakeUrl(backendData.mlUrl);
-                        }
-                        setBackendStatus('done');
-                        setMlStatus('active');
-                        setModelsStatus('pending');
-                        setMlStepDetail('Calling /api/health/ml to wake container...');
-                        setStatusHeadline('Waking AI face engine...');
-                        setStatusDetail(
-                            'Backend API is ready. Pinging /api/health/ml to wake ML service container (may take up to 60s on cold start).'
-                        );
-                    }
-                }
-
-                // Stage 2: Wake ML service via dedicated /api/health/ml (falls back to /api/health if older backend)
-                let data: HealthPayload;
-                try {
-                    data = await fetchHealthSimple(
-                        `${API_BASE_URL}/health/ml`,
-                        activeController.signal,
-                        FETCH_TIMEOUT_MS
-                    );
-                } catch (mlRouteErr: any) {
-                    if (mlRouteErr instanceof WakeupHttpError && mlRouteErr.status === 404) {
-                        data = await fetchHealthSimple(
-                            `${API_BASE_URL}/health`,
-                            activeController.signal,
-                            FETCH_TIMEOUT_MS
-                        );
-                    } else {
-                        throw mlRouteErr;
-                    }
-                }
+                const backendData = await fetchHealthSimple(
+                    `${API_BASE_URL}/health?skipMl=1`,
+                    activeController.signal,
+                    FETCH_TIMEOUT_MS
+                );
 
                 if (cancelled) return;
 
-                if (data?.mlService?.url) {
-                    setMlWakeUrl(data.mlService.url);
-                }
-
-                if (data?.mlService || data?.status === 'ok') {
+                if (backendData?.status === 'ok') {
+                    if (backendData.mlUrl) {
+                        setMlWakeUrl(backendData.mlUrl);
+                    }
                     setBackendStatus('done');
-
-                    if (data.mlService?.reachable) {
-                        const latencyLabel =
-                            typeof data.mlService.latencyMs === 'number'
-                                ? ` • ${(data.mlService.latencyMs / 1000).toFixed(1)}s`
-                                : '';
-                        setMlStatus('done');
-                        setMlStepDetail(
-                            `Online (HTTP ${data.mlService.statusCode ?? 200}${latencyLabel})`
-                        );
-
-                        const modelsLoaded =
-                            data.mlService.modelsLoaded ?? data.mlService.data?.models_loaded;
-                        if (modelsLoaded === false) {
-                            modelPollAttempts += 1;
-                            if (modelPollAttempts >= MAX_MODEL_POLL_ATTEMPTS) {
-                                setModelsStatus('error');
-                                setErrorInfo({
-                                    title: 'Biometric Models Taking Too Long',
-                                    message:
-                                        'The ML service is online, but facial recognition models are still loading into memory. Click Retry Connection to check again.',
-                                });
-                                return;
-                            }
-                            setModelsStatus('active');
-                            setStatusHeadline('Loading biometric models...');
-                            setStatusDetail(
-                                'ML container is online. Preparing facial recognition weights in memory.'
-                            );
-                            scheduleNext(MODEL_PRELOAD_POLL_MS);
-                            return;
-                        }
-
-                        setModelsStatus('done');
-                        setStatusHeadline('All systems online');
-                        setStatusDetail('Launching SmartAttend portal...');
-                        timerId = window.setTimeout(() => {
-                            if (!cancelled) setIsReady(true);
-                        }, 450);
-                        return;
-                    }
-
-                    const mlHttp = data.mlService?.statusCode;
-                    const mlErr = data.mlService?.error || (mlHttp ? `HTTP ${mlHttp}` : 'Unavailable');
-                    setMlStepDetail(mlErr);
-
-                    if (mlHttp === 429) {
-                        setMlStatus('error');
-                        setErrorInfo({
-                            isRateLimited: true,
-                            title: 'AI Engine Temporarily Rate Limited',
-                            message:
-                                'Render paused wake-up calls to the ML service (HTTP 429). Open the ML wake page or wait 60 seconds, then click Retry.',
-                        });
-                        return;
-                    }
-
-                    // ML container is still cold-starting
-                    mlAttempts += 1;
-                    setMlStatus('active');
+                    setMlStatus('pending');
                     setModelsStatus('pending');
-                    setStatusHeadline('Waking AI face engine...');
+                    setAwaitingMlClick(true);
+                    setMlStepDetail('Waiting for you to wake service');
+                    setStatusHeadline('Backend ready');
                     setStatusDetail(
-                        `Backend is ready (${mlErr}). Waiting 60s before re-checking /api/health/ml.`
+                        'Click the button below to wake the AI face recognition service on demand.'
                     );
-
-                    if (mlAttempts >= MAX_ML_ATTEMPTS) {
-                        setMlStatus('error');
-                        setErrorInfo({
-                            title: 'AI Face Engine Timed Out',
-                            message:
-                                'The backend is awake, but the ML face recognition service took too long to respond. Click Retry or open the ML wake page.',
-                        });
-                        return;
-                    }
-
-                    scheduleNext(RETRY_WAIT_MS);
-                    return;
                 }
             } catch (err: any) {
                 if (cancelled || err?.name === 'AbortError') {
@@ -295,11 +181,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                 const httpStatus = err instanceof WakeupHttpError ? err.status : undefined;
                 if (httpStatus === 429) {
-                    if (!backendReady) {
-                        setBackendStatus('error');
-                    } else {
-                        setMlStatus('error');
-                    }
+                    setBackendStatus('error');
                     setErrorInfo({
                         isRateLimited: true,
                         title: 'Wake-up Temporarily Rate Limited',
@@ -309,66 +191,44 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                     return;
                 }
 
-                if (!backendReady) {
-                    const failedFastMs = Date.now() - startedAt;
-                    backendAttempts += 1;
+                const failedFastMs = Date.now() - startedAt;
+                backendAttempts += 1;
 
-                    if (failedFastMs < 4000) {
-                        setShowQuickWakeLink(true);
-                    }
-
-                    const maxAttemptsForCondition = failedFastMs < 4000 ? 2 : MAX_BACKEND_ATTEMPTS;
-                    setBackendStatus('active');
-                    setMlStatus('pending');
-                    setModelsStatus('pending');
-                    setStatusHeadline('Waking up cloud services...');
-                    setStatusDetail(
-                        failedFastMs < 4000
-                            ? `Initial wakeup check was blocked or dropped (${backendAttempts}/${maxAttemptsForCondition}). Waiting 60s before one automatic re-check—or open the wake page below now.`
-                            : `Wake-up signal sent (${backendAttempts}/${MAX_BACKEND_ATTEMPTS}). Waiting 60s for Render container to boot cleanly.`
-                    );
-
-                    if (backendAttempts >= maxAttemptsForCondition) {
-                        setBackendStatus('error');
-                        setErrorInfo({
-                            isRateLimited: failedFastMs < 4000,
-                            title:
-                                failedFastMs < 4000
-                                    ? 'Cloudflare / Render Blocked Auto-Wake'
-                                    : 'Could Not Auto-Wake Backend',
-                            message:
-                                'Render/Cloudflare blocked background wake-up checks while the server was asleep. Open the backend wake page in a new tab, then click Retry Connection.',
-                        });
-                        return;
-                    }
-
-                    scheduleNext(RETRY_WAIT_MS);
-                    return;
-                } else {
-                    mlAttempts += 1;
-                    setMlStatus('active');
-                    setStatusHeadline('Waking AI face engine...');
-                    setStatusDetail(
-                        `Waiting 60s for ML service to finish starting (${mlAttempts}/${MAX_ML_ATTEMPTS})...`
-                    );
-
-                    if (mlAttempts >= MAX_ML_ATTEMPTS) {
-                        setMlStatus('error');
-                        setErrorInfo({
-                            title: 'AI Face Engine Timed Out',
-                            message:
-                                'The ML service took too long to respond. Wait a moment and click Retry.',
-                        });
-                        return;
-                    }
-
-                    scheduleNext(RETRY_WAIT_MS);
+                if (failedFastMs < 4000) {
+                    setShowQuickWakeLink(true);
                 }
+
+                const maxAttemptsForCondition = failedFastMs < 4000 ? 2 : MAX_BACKEND_ATTEMPTS;
+                setBackendStatus('active');
+                setMlStatus('pending');
+                setModelsStatus('pending');
+                setStatusHeadline('Waking up cloud services...');
+                setStatusDetail(
+                    failedFastMs < 4000
+                        ? `Initial wakeup check was blocked or dropped (${backendAttempts}/${maxAttemptsForCondition}). Waiting 60s before one automatic re-check—or open the wake page below now.`
+                        : `Wake-up signal sent (${backendAttempts}/${MAX_BACKEND_ATTEMPTS}). Waiting 60s for Render container to boot cleanly.`
+                );
+
+                if (backendAttempts >= maxAttemptsForCondition) {
+                    setBackendStatus('error');
+                    setErrorInfo({
+                        isRateLimited: failedFastMs < 4000,
+                        title:
+                            failedFastMs < 4000
+                                ? 'Cloudflare / Render Blocked Auto-Wake'
+                                : 'Could Not Auto-Wake Backend',
+                        message:
+                            'Render/Cloudflare blocked background wake-up checks while the server was asleep. Open the backend wake page in a new tab, then click Retry Connection.',
+                    });
+                    return;
+                }
+
+                scheduleBackendRetry(RETRY_WAIT_MS);
             }
         };
 
         // Short 50ms debounce prevents React StrictMode dev double-mount from firing two wakeups
-        timerId = window.setTimeout(checkHealth, 50);
+        timerId = window.setTimeout(wakeBackend, 50);
 
         return () => {
             cancelled = true;
@@ -377,13 +237,140 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         };
     }, [isReady, retryCycle]);
 
-    const handleRetry = () => {
+    // Stage 2: Wake ML service ONLY when explicitly triggered by user click
+    useEffect(() => {
+        if (isReady || mlWakeTrigger === 0) return;
+
+        let cancelled = false;
+        let timerId: number | undefined;
+        let activeController: AbortController | null = null;
+        let modelPollAttempts = 0;
+
+        const wakeMl = async () => {
+            if (cancelled) return;
+
+            activeController = new AbortController();
+
+            try {
+                const data = await fetchHealthSimple(
+                    `${API_BASE_URL}/health/ml`,
+                    activeController.signal,
+                    FETCH_TIMEOUT_MS
+                );
+
+                if (cancelled) return;
+
+                if (data?.mlService?.url) {
+                    setMlWakeUrl(data.mlService.url);
+                }
+
+                if (data?.mlService?.reachable) {
+                    const latencyLabel =
+                        typeof data.mlService.latencyMs === 'number'
+                            ? ` • ${(data.mlService.latencyMs / 1000).toFixed(1)}s`
+                            : '';
+                    setMlStatus('done');
+                    setMlStepDetail(
+                        `Online (HTTP ${data.mlService.statusCode ?? 200}${latencyLabel})`
+                    );
+
+                    const modelsLoaded =
+                        data.mlService.modelsLoaded ?? data.mlService.data?.models_loaded;
+                    if (modelsLoaded === false) {
+                        modelPollAttempts += 1;
+                        if (modelPollAttempts >= MAX_MODEL_POLL_ATTEMPTS) {
+                            setModelsStatus('error');
+                            setErrorInfo({
+                                title: 'Biometric Models Taking Too Long',
+                                message:
+                                    'The ML service is online, but facial recognition models are still loading. Click Retry Connection to check again.',
+                            });
+                            return;
+                        }
+                        setModelsStatus('active');
+                        setStatusHeadline('Loading biometric models...');
+                        setStatusDetail(
+                            'ML container is online. Preparing facial recognition weights in memory.'
+                        );
+                        timerId = window.setTimeout(wakeMl, MODEL_PRELOAD_POLL_MS);
+                        return;
+                    }
+
+                    setModelsStatus('done');
+                    setStatusHeadline('All systems online');
+                    setStatusDetail('Launching SmartAttend portal...');
+                    timerId = window.setTimeout(() => {
+                        if (!cancelled) setIsReady(true);
+                    }, 450);
+                    return;
+                }
+
+                // Do NOT auto-retry unreachable / 429 ML requests; let the user decide when to retry
+                const mlHttp = data?.mlService?.statusCode;
+                const mlErr = data?.mlService?.error || (mlHttp ? `HTTP ${mlHttp}` : 'Unavailable');
+                setMlStatus('error');
+                setMlStepDetail(mlErr);
+                setErrorInfo({
+                    isRateLimited: mlHttp === 429,
+                    title:
+                        mlHttp === 429
+                            ? 'AI Engine Temporarily Rate Limited'
+                            : 'AI Face Engine Unavailable',
+                    message:
+                        mlHttp === 429
+                            ? 'Render paused wake-up calls to the ML service (HTTP 429). Open the ML wake page or wait ~60s, then click Retry.'
+                            : `Backend could not wake the ML service (${mlErr}). Open the ML wake page or click Retry.`,
+                });
+            } catch (err: any) {
+                if (cancelled || err?.name === 'AbortError') {
+                    return;
+                }
+                setMlStatus('error');
+                setMlStepDetail('Request failed');
+                setErrorInfo({
+                    title: 'Could Not Check AI Engine',
+                    message:
+                        'The request to /api/health/ml failed or timed out. Click Retry to try waking the ML service again.',
+                });
+            }
+        };
+
+        wakeMl();
+
+        return () => {
+            cancelled = true;
+            if (timerId !== undefined) window.clearTimeout(timerId);
+            if (activeController) activeController.abort();
+        };
+    }, [isReady, mlWakeTrigger]);
+
+    const handleWakeMl = () => {
         setErrorInfo(null);
+        setAwaitingMlClick(false);
+        setMlStatus('active');
+        setModelsStatus('pending');
+        setElapsedSeconds(0);
+        setRetryCountdown(null);
+        setMlStepDetail('Calling /api/health/ml to wake container...');
+        setStatusHeadline('Waking AI face engine...');
+        setStatusDetail(
+            'Sending one request to wake the ML service container (may take up to 60s on cold start).'
+        );
+        setMlWakeTrigger((c) => c + 1);
+    };
+
+    const handleRetry = () => {
+        if (backendStatus === 'done') {
+            handleWakeMl();
+            return;
+        }
+        setErrorInfo(null);
+        setAwaitingMlClick(false);
         setBackendStatus('active');
         setMlStatus('pending');
         setModelsStatus('pending');
         setStatusHeadline('Reconnecting to cloud services...');
-        setStatusDetail('Pinging backend & ML health endpoints');
+        setStatusDetail('Pinging backend health endpoint');
         setElapsedSeconds(0);
         setRetryCountdown(null);
         setShowQuickWakeLink(false);
@@ -443,6 +430,11 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                             <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                                 <span className="w-2 h-2 rounded-full bg-emerald-500" />
                                 Ready
+                            </span>
+                        ) : awaitingMlClick ? (
+                            <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                                Backend Online
                             </span>
                         ) : (
                             <span className="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">
@@ -509,7 +501,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                         />
                     </div>
 
-                    {/* Footer Hint or Retry Action */}
+                    {/* Footer Hint, Wake ML Button, or Retry Action */}
                     {errorInfo ? (
                         <div className="space-y-2.5">
                             <Button
@@ -517,16 +509,22 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                                 className="w-full h-11 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-md transition-all flex items-center justify-center gap-2"
                             >
                                 <Icons8Refresh className="w-4 h-4" />
-                                <span>Retry Connection</span>
+                                <span>
+                                    {backendStatus === 'done'
+                                        ? 'Retry Waking AI Engine'
+                                        : 'Retry Connection'}
+                                </span>
                             </Button>
-                            <a
-                                href={`${API_BASE_URL}/health`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
-                            >
-                                <span>Open Backend Wake Page ↗</span>
-                            </a>
+                            {backendStatus !== 'done' && (
+                                <a
+                                    href={`${API_BASE_URL}/health`}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="w-full h-10 rounded-2xl border border-gray-200 hover:bg-gray-50 text-gray-700 text-xs font-semibold transition-all flex items-center justify-center gap-1.5"
+                                >
+                                    <span>Open Backend Wake Page ↗</span>
+                                </a>
+                            )}
                             {mlWakeUrl && !mlWakeUrl.includes('localhost') && (
                                 <a
                                     href={`${mlWakeUrl.replace(/\/+$/, '')}/health`}
@@ -537,6 +535,19 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                                     <span>Open ML Wake Page ↗</span>
                                 </a>
                             )}
+                        </div>
+                    ) : awaitingMlClick ? (
+                        <div className="space-y-2.5 pt-1">
+                            <Button
+                                onClick={handleWakeMl}
+                                className="w-full h-11 rounded-2xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold shadow-md transition-all flex items-center justify-center gap-2"
+                            >
+                                <Icons8FaceScan className="w-4 h-4" />
+                                <span>Wake AI Engine &amp; Enter</span>
+                            </Button>
+                            <p className="text-[11px] text-center text-gray-400">
+                                ML service only wakes when you click to avoid unnecessary Render rate limits.
+                            </p>
                         </div>
                     ) : (
                         <div className="space-y-1.5 pt-1 text-center">
