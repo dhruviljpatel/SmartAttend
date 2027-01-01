@@ -308,10 +308,34 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS Middleware (allows requests from frontend and backend)
+DEFAULT_FRONTEND_ORIGIN = "https://smartattend.dhruviljpatel.me"
+
+
+def get_allowed_origins() -> List[str]:
+    origins = {DEFAULT_FRONTEND_ORIGIN}
+    for env_key in ("FRONTEND_URL", "CORS_ORIGIN"):
+        raw = os.getenv(env_key, "")
+        for item in raw.split(","):
+            cleaned = item.strip().rstrip("/")
+            if cleaned:
+                origins.add(cleaned)
+
+    is_local = (
+        os.getenv("ENVIRONMENT", "").lower() == "development"
+        or BACKEND_URL.startswith("http://localhost")
+        or BACKEND_URL.startswith("http://127.0.0.1")
+    )
+    if is_local:
+        origins.add("http://localhost:5173")
+        origins.add("http://127.0.0.1:5173")
+
+    return sorted(origins)
+
+
+# Restricted CORS Middleware (allows only configured frontend origins)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=get_allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

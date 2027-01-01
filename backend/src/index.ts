@@ -13,8 +13,45 @@ const PORT = process.env.PORT || 5000;
 const getMlServiceUrl = (): string =>
   (process.env.ML_SERVICE_URL || 'http://localhost:8000').trim().replace(/\/+$/, '');
 
-// Middlewares with 50MB payload limit for classroom multi-photo submissions
-app.use(cors());
+const DEFAULT_FRONTEND_ORIGIN = 'https://smartattend.dhruviljpatel.me';
+
+const getAllowedOrigins = (): Set<string> => {
+  const origins = new Set<string>([DEFAULT_FRONTEND_ORIGIN]);
+  const envOrigins = [process.env.FRONTEND_URL, process.env.CORS_ORIGIN]
+    .filter(Boolean)
+    .join(',')
+    .split(',')
+    .map((o) => o.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+  for (const origin of envOrigins) {
+    origins.add(origin);
+  }
+
+  if (process.env.NODE_ENV !== 'production') {
+    origins.add('http://localhost:5173');
+    origins.add('http://127.0.0.1:5173');
+  }
+
+  return origins;
+};
+
+const allowedOrigins = getAllowedOrigins();
+
+// Middlewares with restricted CORS and 50MB payload limit for classroom multi-photo submissions
+app.use(
+  cors({
+    origin: (origin, callback) => {
+      // Allow server-to-server calls, cron checks, and ML service requests with no Origin header
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const normalized = origin.trim().replace(/\/+$/, '');
+      callback(null, allowedOrigins.has(normalized));
+    },
+  })
+);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
