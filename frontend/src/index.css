@@ -19,7 +19,51 @@
     }
 
     html {
-        @apply font-mono overflow-y-scroll;
+        @apply font-mono overflow-y-scroll scroll-smooth;
+    }
+
+    ::selection {
+        background-color: #4f46e5;
+        color: #ffffff;
+    }
+}
+
+@keyframes showcase-enter {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes showcase-progress {
+    from {
+        transform: scaleX(0);
+    }
+    to {
+        transform: scaleX(1);
+    }
+}
+
+.animate-showcase-enter {
+    animation: showcase-enter 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-showcase-progress {
+    transform-origin: left;
+    animation: showcase-progress 4.8s linear both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    html {
+        scroll-behavior: auto;
+    }
+    .animate-showcase-enter,
+    .animate-showcase-progress {
+        animation: none;
     }
 }
 
