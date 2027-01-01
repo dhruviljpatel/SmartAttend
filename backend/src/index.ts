@@ -14,10 +14,11 @@ const getMlServiceUrl = (): string =>
   (process.env.ML_SERVICE_URL || 'http://localhost:8000').trim().replace(/\/+$/, '');
 
 const DEFAULT_FRONTEND_ORIGIN = 'https://smartattend.dhruviljpatel.me';
+const DEFAULT_ML_ORIGIN = 'https://smartattend-1-mnyf.onrender.com';
 
 const getAllowedOrigins = (): Set<string> => {
-  const origins = new Set<string>([DEFAULT_FRONTEND_ORIGIN]);
-  const envOrigins = [process.env.FRONTEND_URL, process.env.CORS_ORIGIN]
+  const origins = new Set<string>([DEFAULT_FRONTEND_ORIGIN, DEFAULT_ML_ORIGIN]);
+  const envOrigins = [process.env.FRONTEND_URL, process.env.CORS_ORIGIN, process.env.ML_SERVICE_URL]
     .filter(Boolean)
     .join(',')
     .split(',')
@@ -31,6 +32,7 @@ const getAllowedOrigins = (): Set<string> => {
   if (process.env.NODE_ENV !== 'production') {
     origins.add('http://localhost:5173');
     origins.add('http://127.0.0.1:5173');
+    origins.add('http://localhost:8000');
   }
 
   return origins;
