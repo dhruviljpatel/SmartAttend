@@ -67,7 +67,9 @@ app.use('/students', studentRoutes);
 app.use('/subjects', subjectRoutes);
 app.use('/attendance', attendanceRoutes);
 
-async function probeMlHealth(): Promise<Record<string, any>> {
+let inflightMlProbe: Promise<Record<string, any>> | null = null;
+
+async function runMlHealthProbe(): Promise<Record<string, any>> {
   const mlUrl = getMlServiceUrl();
   const startedAt = Date.now();
   const mlStatus: Record<string, any> = {
@@ -108,6 +110,25 @@ async function probeMlHealth(): Promise<Record<string, any>> {
   return mlStatus;
 }
 
+// Deduplicate concurrent ML health probes so boot warmup and /api/health/ml share one request
+function probeMlHealth(): Promise<Record<string, any>> {
+  if (!inflightMlProbe) {
+    inflightMlProbe = runMlHealthProbe().finally(() => {
+      inflightMlProbe = null;
+    });
+  }
+  return inflightMlProbe;
+}
+
+// Root health route so Render's default GET / and HEAD / checks return 200 OK
+app.get('/', (_req, res) => {
+  res.json({
+    status: 'ok',
+    service: 'SmartAttend API',
+    timestamp: new Date().toISOString(),
+  });
+});
+
 // Health check routes with live ML service connectivity diagnostics
 app.get(['/api/health', '/health'], async (req, res) => {
   const skipMl = req.query.skipMl === '1' || req.query.skipMl === 'true';
@@ -145,7 +166,11 @@ app.get(['/api/health/ml', '/health/ml'], async (_req, res) => {
   });
 });
 
-// Start the server
+// Start the server and kick off a single background ML wakeup immediately in parallel
 app.listen(PORT, () => {
   console.log(`Server is running on http://localhost:${PORT}`);
+  const mlUrl = getMlServiceUrl();
+  if (!mlUrl.includes('localhost') && !mlUrl.includes('127.0.0.1')) {
+    void probeMlHealth().catch(() => {});
+  }
 });

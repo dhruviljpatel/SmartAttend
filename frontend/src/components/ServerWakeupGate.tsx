@@ -46,6 +46,7 @@ const RETRY_WAIT_MS = 60000;
 const FETCH_TIMEOUT_MS = 75000;
 const MAX_BACKEND_ATTEMPTS = 3;
 const MAX_ML_ATTEMPTS = 4;
+const MAX_MODEL_POLL_ATTEMPTS = 12;
 const MODEL_PRELOAD_POLL_MS = 5000;
 
 class WakeupHttpError extends Error {
@@ -109,6 +110,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
     );
     const [elapsedSeconds, setElapsedSeconds] = useState(0);
     const [retryCountdown, setRetryCountdown] = useState<number | null>(null);
+    const [showQuickWakeLink, setShowQuickWakeLink] = useState(false);
     const [mlWakeUrl, setMlWakeUrl] = useState<string | null>(null);
     const [mlStepDetail, setMlStepDetail] = useState('FastAPI Recognition Service');
     const [errorInfo, setErrorInfo] = useState<WakeupError | null>(null);
@@ -133,13 +135,15 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         let backendReady = false;
         let backendAttempts = 0;
         let mlAttempts = 0;
+        let modelPollAttempts = 0;
 
         const scheduleNext = (delayMs: number) => {
             if (cancelled) return;
             setRetryCountdown(delayMs >= 10000 ? Math.ceil(delayMs / 1000) : null);
             timerId = window.setTimeout(() => {
                 setRetryCountdown(null);
-                checkHealth();
+                // Short 50ms debounce prevents React StrictMode dev double-mount from firing two wakeups
+        timerId = window.setTimeout(checkHealth, 50);
             }, delayMs);
         };
 
@@ -218,8 +222,17 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                         const modelsLoaded =
                             data.mlService.modelsLoaded ?? data.mlService.data?.models_loaded;
-                        if (modelsLoaded === false && mlAttempts < MAX_ML_ATTEMPTS) {
-                            mlAttempts += 1;
+                        if (modelsLoaded === false) {
+                            modelPollAttempts += 1;
+                            if (modelPollAttempts >= MAX_MODEL_POLL_ATTEMPTS) {
+                                setModelsStatus('error');
+                                setErrorInfo({
+                                    title: 'Biometric Models Taking Too Long',
+                                    message:
+                                        'The ML service is online, but facial recognition models are still loading into memory. Click Retry Connection to check again.',
+                                });
+                                return;
+                            }
                             setModelsStatus('active');
                             setStatusHeadline('Loading biometric models...');
                             setStatusDetail(
@@ -298,32 +311,33 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
 
                 if (!backendReady) {
                     const failedFastMs = Date.now() - startedAt;
+                    backendAttempts += 1;
+
                     if (failedFastMs < 4000) {
-                        setBackendStatus('error');
-                        setErrorInfo({
-                            isRateLimited: true,
-                            title: 'Cloudflare / Render Blocked Auto-Wake',
-                            message:
-                                'Render returned an immediate 429 / proxy block to browser fetch. Open the backend wake page in a new tab to wake it up, then come back and click Retry Connection.',
-                        });
-                        return;
+                        setShowQuickWakeLink(true);
                     }
 
-                    backendAttempts += 1;
+                    const maxAttemptsForCondition = failedFastMs < 4000 ? 2 : MAX_BACKEND_ATTEMPTS;
                     setBackendStatus('active');
                     setMlStatus('pending');
                     setModelsStatus('pending');
                     setStatusHeadline('Waking up cloud services...');
                     setStatusDetail(
-                        `Wake-up signal sent (${backendAttempts}/${MAX_BACKEND_ATTEMPTS}). Waiting 60s for Render container to boot cleanly.`
+                        failedFastMs < 4000
+                            ? `Initial wakeup check was blocked or dropped (${backendAttempts}/${maxAttemptsForCondition}). Waiting 60s before one automatic re-check—or open the wake page below now.`
+                            : `Wake-up signal sent (${backendAttempts}/${MAX_BACKEND_ATTEMPTS}). Waiting 60s for Render container to boot cleanly.`
                     );
 
-                    if (backendAttempts >= MAX_BACKEND_ATTEMPTS) {
+                    if (backendAttempts >= maxAttemptsForCondition) {
                         setBackendStatus('error');
                         setErrorInfo({
-                            title: 'Could Not Auto-Wake Backend',
+                            isRateLimited: failedFastMs < 4000,
+                            title:
+                                failedFastMs < 4000
+                                    ? 'Cloudflare / Render Blocked Auto-Wake'
+                                    : 'Could Not Auto-Wake Backend',
                             message:
-                                'Render/Cloudflare blocked background wake-up checks while the server was asleep. Open the backend wake page in a new tab, then click Retry.',
+                                'Render/Cloudflare blocked background wake-up checks while the server was asleep. Open the backend wake page in a new tab, then click Retry Connection.',
                         });
                         return;
                     }
@@ -353,7 +367,8 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
             }
         };
 
-        checkHealth();
+        // Short 50ms debounce prevents React StrictMode dev double-mount from firing two wakeups
+        timerId = window.setTimeout(checkHealth, 50);
 
         return () => {
             cancelled = true;
@@ -371,6 +386,7 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
         setStatusDetail('Pinging backend & ML health endpoints');
         setElapsedSeconds(0);
         setRetryCountdown(null);
+        setShowQuickWakeLink(false);
         setMlStepDetail('FastAPI Recognition Service');
         setRetryCycle((c) => c + 1);
     };
@@ -527,14 +543,16 @@ export function ServerWakeupGate({ children }: ServerWakeupGateProps) {
                             <p className="text-[11px] text-gray-400">
                                 Free-tier cloud instances sleep after inactivity. First wake-up usually takes 20–50 seconds.
                             </p>
-                            {elapsedSeconds >= 18 && backendStatus !== 'done' && (
+                            {(showQuickWakeLink || elapsedSeconds >= 18) && backendStatus !== 'done' && (
                                 <a
                                     href={`${API_BASE_URL}/health`}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="inline-block text-[11px] font-semibold text-indigo-600 hover:text-indigo-700 underline underline-offset-2"
                                 >
-                                    Taking too long? Open backend wake page ↗
+                                    {showQuickWakeLink
+                                        ? 'Open backend wake page now ↗'
+                                        : 'Taking too long? Open backend wake page ↗'}
                                 </a>
                             )}
                             {elapsedSeconds >= 25 &&
