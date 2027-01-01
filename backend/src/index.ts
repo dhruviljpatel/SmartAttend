@@ -129,10 +129,10 @@ app.get('/', (_req, res) => {
   });
 });
 
-// Health check routes with live ML service connectivity diagnostics
+// Health check routes: /api/health checks backend only unless ?includeMl=1 is passed
 app.get(['/api/health', '/health'], async (req, res) => {
-  const skipMl = req.query.skipMl === '1' || req.query.skipMl === 'true';
-  if (skipMl) {
+  const includeMl = req.query.includeMl === '1' || req.query.includeMl === 'true';
+  if (!includeMl) {
     res.json({
       status: 'ok',
       message: 'SmartAttend API is running',
@@ -166,11 +166,7 @@ app.get(['/api/health/ml', '/health/ml'], async (_req, res) => {
   });
 });
 
-// Start the server and kick off a single background ML wakeup immediately in parallel
+// Start the server (ML service is woken strictly on demand, never automatically on boot)
 app.listen(PORT, () => {
   console.log(`Server is running on http://localhost:${PORT}`);
-  const mlUrl = getMlServiceUrl();
-  if (!mlUrl.includes('localhost') && !mlUrl.includes('127.0.0.1')) {
-    void probeMlHealth().catch(() => {});
-  }
 });

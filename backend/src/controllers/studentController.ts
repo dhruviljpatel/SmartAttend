@@ -407,8 +407,8 @@ export const checkFaceLogin = async (req: Request, res: Response): Promise<void>
         if (mlData.embeddings && mlData.embeddings.length > 0) {
           queryEmbedding = mlData.embeddings[0];
         }
-      } else {
-        // Fallback: Check if /verify-face/base64 is available
+      } else if (mlResponse.status === 404) {
+        // Fallback only if /extract-embeddings/base64 endpoint does not exist
         const verifyResponse = await fetch(`${mlUrl}/verify-face/base64`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -424,13 +424,23 @@ export const checkFaceLogin = async (req: Request, res: Response): Promise<void>
             queryEmbedding = verifyData.face_embedding || null;
           }
         } else {
-          const errText = await mlResponse.text();
+          const errText = await verifyResponse.text();
           res.status(502).json({
-            error: `ML facial recognition service returned status ${mlResponse.status}.`,
+            error: `ML facial recognition service returned status ${verifyResponse.status}.`,
             details: errText,
           });
           return;
         }
+      } else {
+        const errText = await mlResponse.text();
+        res.status(mlResponse.status === 429 ? 429 : 502).json({
+          error:
+            mlResponse.status === 429
+              ? 'ML facial recognition service is temporarily rate-limited (429). Please wait a moment and try again.'
+              : `ML facial recognition service returned status ${mlResponse.status}.`,
+          details: errText,
+        });
+        return;
       }
     } catch (fetchErr: any) {
       console.error('[FaceLogin] ML service connection error:', fetchErr);

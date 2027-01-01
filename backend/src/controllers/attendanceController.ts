@@ -122,30 +122,33 @@ export const takeAttendance = async (req: Request, res: Response): Promise<void>
           }
         } else {
           lastMlError = `HTTP ${mlResponse.status}`;
-        }
+          // Only fall back if /extract-embeddings/base64 does not exist (404);
+          // on 429/502/503 stop immediately so remaining images do not flood a waking/throttled ML service.
+          if (mlResponse.status === 404) {
+            const predictRes = await fetch(`${mlUrl}/predict-attendance/base64`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ image_base64: imageBase64 }),
+            });
 
-        // Fallback: If /extract-embeddings was not supported, try /predict-attendance/base64
-        if (!extracted) {
-          const predictRes = await fetch(`${mlUrl}/predict-attendance/base64`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ image_base64: imageBase64 }),
-          });
-
-          if (predictRes.ok) {
-            mlServiceSuccess = true;
-            const mlData = (await predictRes.json()) as PredictResponse;
-            totalFacesDetected += mlData.total_faces_detected || 0;
-            if (Array.isArray(mlData.detected_student_ids)) {
-              mlData.detected_student_ids.forEach((id) => detectedStudentIdsSet.add(Number(id)));
+            if (predictRes.ok) {
+              mlServiceSuccess = true;
+              const mlData = (await predictRes.json()) as PredictResponse;
+              totalFacesDetected += mlData.total_faces_detected || 0;
+              if (Array.isArray(mlData.detected_student_ids)) {
+                mlData.detected_student_ids.forEach((id) => detectedStudentIdsSet.add(Number(id)));
+              }
+            } else {
+              lastMlError = `HTTP ${predictRes.status}`;
             }
-          } else {
-            lastMlError = `HTTP ${predictRes.status}`;
+          } else if (mlResponse.status === 429 || mlResponse.status === 502 || mlResponse.status === 503) {
+            break;
           }
         }
       } catch (mlErr: any) {
         lastMlError = mlErr?.message || 'Connection failed';
         console.error('[ML Service error connecting to Python microservice]:', mlErr);
+        break;
       }
     }
 
